@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Air Strings — Mid-Air Virtual Instrument</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <div id="app">
+      <video id="webcam" autoplay playsinline muted></video>
+      <canvas id="stage"></canvas>
+
+      <header id="toolbar" class="toolbar hidden">
+        <div class="toolbar-brand">
+          <span class="status-dot" id="status-dot"></span>
+          <span class="brand-title">AIR STRINGS</span>
+          <span class="mode-badge" id="mode-badge">CAMERA</span>
+        </div>
+
+        <div class="toolbar-controls">
+          <div class="segmented" role="group" aria-label="Musical scale">
+            <button data-scale="pentatonic" class="seg-btn active" title="Key 1">1 Pentatonic</button>
+            <button data-scale="major" class="seg-btn" title="Key 2">2 Major</button>
+            <button data-scale="chromatic" class="seg-btn" title="Key 3">3 Chromatic</button>
+          </div>
+
+          <button id="btn-face" class="ctrl-btn" title="Toggle face landmarks (F)">Face: Off</button>
+          <button id="btn-hud" class="ctrl-btn active" title="Toggle live tracking HUD (H)">HUD: On</button>
+          <button id="btn-mute" class="ctrl-btn" title="Toggle audio mute (M)">Audio: On</button>
+          <button id="btn-undo" class="ctrl-btn" title="Remove last string (Z)">Undo</button>
+          <button id="btn-clear" class="ctrl-btn danger" title="Clear all strings (C)">Clear</button>
+          <button id="btn-demo-toggle" class="ctrl-btn" title="Switch between Webcam and Mouse Demo mode">Demo Mode</button>
+        </div>
+      </header>
+
+      <div id="start-overlay" class="start-overlay">
+        <div class="start-card">
+          <div class="pill">MediaPipe Vision · Web Audio Karplus-Strong</div>
+          <h1>Air Strings</h1>
+          <p class="subtitle">
+            Pinch with both hands in mid-air to pull &amp; anchor glowing strings.
+            String length sets the pitch. Flick or strum through them to play.
+          </p>
+
+          <div class="gesture-guide">
+            <div class="guide-item">
+              <span class="guide-key">PINCH ×2</span>
+              <span>Both hands pinch to pull a string</span>
+            </div>
+            <div class="guide-item">
+              <span class="guide-key">RELEASE</span>
+              <span>Let go to lock string &amp; pitch in air</span>
+            </div>
+            <div class="guide-item">
+              <span class="guide-key">FLICK</span>
+              <span>Swipe fingertip across strings to strum</span>
+            </div>
+          </div>
+
+          <div class="start-actions">
+            <button id="btn-start-camera" class="primary-btn">Start Camera &amp; Audio</button>
+            <button id="btn-start-demo" class="secondary-btn">Try Mouse Demo (No Camera)</button>
+          </div>
+
+          <p id="start-status" class="start-status">
+            Runs 100% locally in your browser using pre-trained MediaPipe models.
+          </p>
+        </div>
+      </div>
+
+      <div id="hint-toast" class="hint-toast hidden"></div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
