@@ -1,7 +1,9 @@
 import type { Point } from '../engine/geometry';
 import { midpoint } from '../engine/geometry';
 import type {
+  ActiveEndpointGrab,
   EngineSnapshot,
+  HoveredEndpoint,
   PinchDebugState,
   PreviewString,
   SparkParticle,
@@ -84,10 +86,14 @@ export function renderFrame(params: RenderParams): void {
     drawFaceDots(ctx, facePoints);
   }
 
-  // 3. Anchored virtual strings (vibrating glow)
+  // 3. Anchored virtual strings (vibrating glow + active resize highlight)
+  const grabbedStringIds = new Set(snapshot.activeGrabs.map((g) => g.stringId));
   for (const s of snapshot.strings) {
-    drawAnchoredString(ctx, s);
+    drawAnchoredString(ctx, s, grabbedStringIds.has(s.id));
   }
+
+  // 3b. Magnetic endpoint hover & active grab rings (for shortening / resizing a side)
+  drawEndpointIndicators(ctx, snapshot.hoveredEndpoints, snapshot.activeGrabs);
 
   // 4. Live preview string while pinching / dragging
   if (snapshot.previewString) {
@@ -193,17 +199,35 @@ function drawHands(
       ctx.fill();
     }
 
-    // Glowing pinch halo when fingers touch
+    // Pinch readiness meter + glowing pinch halo
     const pState = pinchMap.get(hand.id);
-    if (pState?.pinching) {
-      ctx.strokeStyle = '#90e0ef';
-      ctx.lineWidth = 2.2;
-      ctx.shadowColor = '#4cc9f0';
-      ctx.shadowBlur = 14;
-      ctx.beginPath();
-      ctx.arc(pState.pinchPoint.x, pState.pinchPoint.y, 13, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.shadowBlur = 0;
+    if (pState) {
+      if (pState.pinching) {
+        const ringColor = pState.grabbingEndpoint ? '#ffd166' : '#90e0ef';
+        const glowColor = pState.grabbingEndpoint ? '#f59e0b' : '#4cc9f0';
+        ctx.strokeStyle = ringColor;
+        ctx.lineWidth = 2.6;
+        ctx.shadowColor = glowColor;
+        ctx.shadowBlur = 16;
+        ctx.beginPath();
+        ctx.arc(pState.pinchPoint.x, pState.pinchPoint.y, 13, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.shadowBlur = 0;
+      } else if (pState.pinchStrength > 0.25) {
+        // Converging visual guide between thumb tip (4) and index tip (8) as you close to pinch
+        const alpha = (pState.pinchStrength - 0.25) * 0.9;
+        ctx.strokeStyle = `rgba(144, 224, 239, ${alpha.toFixed(2)})`;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(lm[4].x, lm[4].y);
+        ctx.lineTo(lm[8].x, lm[8].y);
+        ctx.stroke();
+
+        const radius = 20 - pState.pinchStrength * 7;
+        ctx.beginPath();
+        ctx.arc(pState.pinchPoint.x, pState.pinchPoint.y, radius, 0, Math.PI * 2);
+        ctx.stroke();
+      }
     }
   }
 
@@ -214,36 +238,90 @@ function drawPreviewString(
   ctx: CanvasRenderingContext2D,
   preview: PreviewString,
 ): void {
-  const { p1, p2, lengthPx, note } = preview;
-  const valid = lengthPx >= 80;
+  const { p1, p2, lengthPx, note, ready, confirmProgress } = preview;
 
   ctx.save();
-  ctx.setLineDash([7, 6]);
-  ctx.strokeStyle = valid
-    ? 'rgba(144, 224, 239, 0.9)'
-    : 'rgba(255, 255, 255, 0.4)';
-  ctx.lineWidth = 2.5;
-  ctx.shadowColor = '#4cc9f0';
-  ctx.shadowBlur = valid ? 14 : 0;
-  ctx.beginPath();
-  ctx.moveTo(p1.x, p1.y);
-  ctx.lineTo(p2.x, p2.y);
-  ctx.stroke();
-  ctx.setLineDash([]);
+  if (ready) {
+    // Solid bright cyan glow signals releasing now will cleanly anchor the string
+    ctx.strokeStyle = 'rgba(76, 201, 240, 0.55)';
+    ctx.lineWidth = 7;
+    ctx.shadowColor = '#4cc9f0';
+    ctx.shadowBlur = 16;
+    ctx.beginPath();
+    ctx.moveTo(p1.x, p1.y);
+    ctx.lineTo(p2.x, p2.y);
+    ctx.stroke();
 
-  drawPinCap(ctx, p1, valid ? 5.5 : 4);
-  drawPinCap(ctx, p2, valid ? 5.5 : 4);
-
-  if (valid) {
-    const mid = midpoint(p1, p2);
-    drawNoteLabel(ctx, mid.x, mid.y - 16, `${note.name} · ${Math.round(lengthPx)}px`, 0.85);
+    ctx.strokeStyle = '#e0f7ff';
+    ctx.lineWidth = 2.2;
+    ctx.shadowBlur = 0;
+    ctx.beginPath();
+    ctx.moveTo(p1.x, p1.y);
+    ctx.lineTo(p2.x, p2.y);
+    ctx.stroke();
+  } else {
+    ctx.setLineDash([7, 6]);
+    ctx.strokeStyle = `rgba(144, 224, 239, ${(0.35 + confirmProgress * 0.45).toFixed(2)})`;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(p1.x, p1.y);
+    ctx.lineTo(p2.x, p2.y);
+    ctx.stroke();
+    ctx.setLineDash([]);
   }
+
+  drawPinCap(ctx, p1, ready ? 6 : 4);
+  drawPinCap(ctx, p2, ready ? 6 : 4);
+
+  const mid = midpoint(p1, p2);
+  if (ready) {
+    drawNoteLabel(ctx, mid.x, mid.y - 16, `${note.name} · ${Math.round(lengthPx)}px`, 0.95);
+  } else if (lengthPx >= 24) {
+    drawNoteLabel(ctx, mid.x, mid.y - 16, 'pull apart...', 0.65);
+  }
+  ctx.restore();
+}
+
+function drawEndpointIndicators(
+  ctx: CanvasRenderingContext2D,
+  hovered: readonly HoveredEndpoint[],
+  activeGrabs: readonly ActiveEndpointGrab[],
+): void {
+  ctx.save();
+
+  for (const h of hovered) {
+    ctx.strokeStyle = 'rgba(255, 209, 102, 0.72)';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.arc(h.point.x, h.point.y, 16, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  for (const g of activeGrabs) {
+    ctx.strokeStyle = '#ffd166';
+    ctx.lineWidth = 2.8;
+    ctx.shadowColor = '#f59e0b';
+    ctx.shadowBlur = 14;
+    ctx.beginPath();
+    ctx.arc(g.point.x, g.point.y, 15, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    ctx.fillStyle = '#ffd166';
+    ctx.beginPath();
+    ctx.arc(g.point.x, g.point.y, 5.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
   ctx.restore();
 }
 
 function drawAnchoredString(
   ctx: CanvasRenderingContext2D,
   s: VirtualString,
+  beingResized: boolean,
 ): void {
   const { p1, p2, amplitude, phase, pluckT, direction, glow, note } = s;
   const dx = p2.x - p1.x;
@@ -305,9 +383,12 @@ function drawAnchoredString(
   drawPinCap(ctx, p1, 4.8 + glow * 1.6);
   drawPinCap(ctx, p2, 4.8 + glow * 1.6);
 
-  // Floating note label above midpoint
+  // Floating note label above midpoint (includes live pixel length while resizing a side)
   const mid = midpoint(p1, p2);
-  drawNoteLabel(ctx, mid.x, mid.y - 14, note.name, 0.72 + glow * 0.28);
+  const label = beingResized
+    ? `${note.name} · ${Math.round(s.lengthPx)}px`
+    : note.name;
+  drawNoteLabel(ctx, mid.x, mid.y - 14, label, beingResized ? 0.98 : 0.72 + glow * 0.28);
 
   ctx.restore();
 }

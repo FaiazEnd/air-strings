@@ -166,8 +166,11 @@ export class VisionTracker {
 
     for (let i = 0; i < (handRes.landmarks?.length ?? 0); i++) {
       const rawLandmarks = handRes.landmarks[i];
+      const rawWorldLandmarks = handRes.worldLandmarks?.[i];
       const rawHandedness =
-        handRes.handednesses?.[i]?.[0]?.categoryName ?? (i === 0 ? 'Right' : 'Left');
+        handRes.handedness?.[i]?.[0]?.categoryName ??
+        handRes.handednesses?.[i]?.[0]?.categoryName ??
+        (i === 0 ? 'Right' : 'Left');
       // Because video is mirrored, MediaPipe's 'Left'/'Right' maps naturally to user's hands
       const handedness: 'Left' | 'Right' =
         rawHandedness === 'Left' ? 'Left' : 'Right';
@@ -189,7 +192,19 @@ export class VisionTracker {
         });
       }
 
-      hands.push({ id, handedness, landmarks, normalizedLandmarks });
+      const worldLandmarks = rawWorldLandmarks?.map((w) => ({
+        x: -w.x,
+        y: w.y,
+        z: w.z,
+      }));
+
+      hands.push({
+        id,
+        handedness,
+        landmarks,
+        normalizedLandmarks,
+        worldLandmarks,
+      });
     }
 
     let facePoints: Point[] = [];

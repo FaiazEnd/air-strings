@@ -1,6 +1,12 @@
 import { clamp, distance, midpoint, Point, segmentsIntersect } from './geometry';
 import { lengthToNote, NoteInfo, ScaleMode } from './music';
 
+export interface Point3D {
+  x: number;
+  y: number;
+  z: number;
+}
+
 export interface TrackedHand {
   /** Stable slot/handedness identifier (e.g. 'Left', 'Right'). */
   id: string;
@@ -9,6 +15,8 @@ export interface TrackedHand {
   landmarks: Point[];
   /** 21 landmarks normalized in [0, 1] space (already mirrored). */
   normalizedLandmarks: Point[];
+  /** Optional 21 3D world landmarks in meters (perspective-invariant pinch accuracy). */
+  worldLandmarks?: Point3D[];
 }
 
 export interface FrameInput {
@@ -19,11 +27,17 @@ export interface FrameInput {
   faceCount: number;
 }
 
+export type EndpointSide = 'p1' | 'p2';
+
 export interface PreviewString {
   p1: Point;
   p2: Point;
   lengthPx: number;
   note: NoteInfo;
+  /** True once the pull meets minimum length and hold/stretch intent criteria. */
+  ready: boolean;
+  /** Progress [0, 1] toward intentional pull confirmation. */
+  confirmProgress: number;
 }
 
 export interface VirtualString {
@@ -44,6 +58,19 @@ export interface VirtualString {
   direction: 1 | -1;
   /** Glow intensity [0, 1] decaying after pluck. */
   glow: number;
+}
+
+export interface ActiveEndpointGrab {
+  handId: string;
+  stringId: number;
+  side: EndpointSide;
+  point: Point;
+}
+
+export interface HoveredEndpoint {
+  stringId: number;
+  side: EndpointSide;
+  point: Point;
 }
 
 export interface SparkParticle {
@@ -75,14 +102,21 @@ export interface HudLogEntry {
 export interface PinchDebugState {
   handId: string;
   pinching: boolean;
+  /** Smoothed scale-invariant pinch gap. */
   gap: number;
+  /** Normalized closeness [0, 1] where 1 = firmly pinched, 0 = open. */
+  pinchStrength: number;
   pinchPoint: Point;
+  /** Whether this hand is currently grabbing an existing string endpoint. */
+  grabbingEndpoint: boolean;
 }
 
 export interface EngineSnapshot {
   strings: readonly VirtualString[];
   previewString: PreviewString | null;
   pinchStates: readonly PinchDebugState[];
+  activeGrabs: readonly ActiveEndpointGrab[];
+  hoveredEndpoints: readonly HoveredEndpoint[];
   sparks: readonly SparkParticle[];
   logs: readonly HudLogEntry[];
   scale: ScaleMode;
@@ -93,16 +127,49 @@ export interface EngineSnapshot {
 
 interface InternalHandMemory {
   pinching: boolean;
-  gap: number;
+  smoothedGap: number;
+  smoothedPinchPoint: Point;
+  /** Last rock-steady pinch point while firmly pinched (prevents opening-finger snap). */
+  stablePinchPoint: Point;
+  /** Timestamp when gap first stayed below pinchOn (for confirm debounce). */
+  belowOnSinceMs: number | null;
+  /** Timestamp when gap first stayed above pinchOff (for release debounce). */
+  aboveOffSinceMs: number | null;
   lastSeenMs: number;
   lastTipPositions: Map<number, Point>;
   lastTelemetryLogMs: number;
 }
 
+interface InternalEndpointGrab {
+  handId: string;
+  stringId: number;
+  side: EndpointSide;
+  lastNoteName: string;
+  lastSeenMs: number;
+}
+
 export const ENGINE_CONFIG = {
-  PINCH_ON: 0.24,
-  PINCH_OFF: 0.32,
-  MIN_STRING_LENGTH_PX: 80,
+  // 2D normalized pinch thresholds (thumb-index / palmScale)
+  PINCH_ON_2D: 0.26,
+  PINCH_OFF_2D: 0.36,
+  // 3D world-coordinate thresholds (slightly wider because fingertip bone centers sit ~1.5cm apart on touch)
+  PINCH_ON_3D: 0.34,
+  PINCH_OFF_3D: 0.46,
+  // Temporal smoothing & debounce for intentional pinches
+  GAP_EMA_ALPHA: 0.48,
+  POINT_EMA_ALPHA: 0.55,
+  PINCH_CONFIRM_MS: 55,
+  PINCH_RELEASE_MS: 85,
+  // Intentional two-hand string pull qualification
+  MIN_STRING_LENGTH_PX: 65,
+  MIN_PULL_HOLD_MS: 140,
+  MIN_PULL_DELTA_PX: 22,
+  PULL_DROP_GRACE_MS: 140,
+  // Pinch-to-resize existing string endpoints
+  ENDPOINT_GRAB_RADIUS_PX: 54,
+  ENDPOINT_HOVER_RADIUS_PX: 68,
+  POINTER_GRAB_RADIUS_PX: 32,
+  // Plucking & limits
   MAX_STRINGS: 12,
   MIN_FLICK_SPEED_PX_S: 220,
   PLUCK_COOLDOWN_MS: 95,
@@ -112,6 +179,62 @@ export const ENGINE_CONFIG = {
   STRUM_FINGERTIP_INDICES: [8, 12, 16, 20] as const,
 };
 
+const POINTER_HAND_ID = '__pointer__';
+
+function distance3D(a: Point3D, b: Point3D): number {
+  return Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z);
+}
+
+/**
+ * Rejects a tightly clenched fist where index, middle, and ring tips are all curled
+ * back toward the wrist behind their PIP joints. Allows both open "OK" pinches and
+ * curled-finger "guitar pick" pinches.
+ */
+function isClosedFist(hand: TrackedHand): boolean {
+  if (hand.worldLandmarks && hand.worldLandmarks.length >= 21) {
+    const w = hand.worldLandmarks;
+    const indexCurled = distance3D(w[8], w[0]) < distance3D(w[6], w[0]) * 0.92;
+    const middleCurled = distance3D(w[12], w[0]) < distance3D(w[10], w[0]) * 0.95;
+    const ringCurled = distance3D(w[16], w[0]) < distance3D(w[14], w[0]) * 0.95;
+    return indexCurled && middleCurled && ringCurled;
+  }
+  const lm = hand.landmarks;
+  if (lm.length < 21) return false;
+  const indexCurled = distance(lm[8], lm[0]) < distance(lm[6], lm[0]) * 0.9;
+  const middleCurled = distance(lm[12], lm[0]) < distance(lm[10], lm[0]) * 0.95;
+  const ringCurled = distance(lm[16], lm[0]) < distance(lm[14], lm[0]) * 0.95;
+  return indexCurled && middleCurled && ringCurled;
+}
+
+function measurePinchGap(hand: TrackedHand): {
+  gap: number;
+  pinchOn: number;
+  pinchOff: number;
+} {
+  if (hand.worldLandmarks && hand.worldLandmarks.length >= 21) {
+    const w = hand.worldLandmarks;
+    const palmScale = Math.max(
+      distance3D(w[0], w[9]),
+      distance3D(w[5], w[17]),
+      1e-4,
+    );
+    return {
+      gap: distance3D(w[4], w[8]) / palmScale,
+      pinchOn: ENGINE_CONFIG.PINCH_ON_3D,
+      pinchOff: ENGINE_CONFIG.PINCH_OFF_3D,
+    };
+  }
+
+  const lm = hand.landmarks;
+  // Max of wrist->middleMCP and palm knuckle width stays stable under hand tilt
+  const palmScale = Math.max(distance(lm[0], lm[9]), distance(lm[5], lm[17]), 1e-4);
+  return {
+    gap: distance(lm[4], lm[8]) / palmScale,
+    pinchOn: ENGINE_CONFIG.PINCH_ON_2D,
+    pinchOff: ENGINE_CONFIG.PINCH_OFF_2D,
+  };
+}
+
 export class GestureEngine {
   private scale: ScaleMode = 'pentatonic';
   private strings: VirtualString[] = [];
@@ -119,8 +242,17 @@ export class GestureEngine {
   private sparks: SparkParticle[] = [];
   private logs: HudLogEntry[] = [];
   private handMemory = new Map<string, InternalHandMemory>();
+  private endpointGrabs = new Map<string, InternalEndpointGrab>();
+  private hoveredEndpoints: HoveredEndpoint[] = [];
   private nextStringId = 1;
+
+  // Two-hand pull state
   private wasPulling = false;
+  private pullStartedAtMs = 0;
+  private pullInitialLengthPx = 0;
+  private pullLastTwoHandMs = 0;
+  private lastStablePreview: PreviewString | null = null;
+
   private lastTimestampMs: number | null = null;
   private lastViewportWidth = 1280;
   private lastHandCount = 0;
@@ -130,6 +262,7 @@ export class GestureEngine {
 
   // Pointer (mouse/touch) demo mode state
   private pointerPullStart: Point | null = null;
+  private pointerHover: HoveredEndpoint | null = null;
 
   public setScale(scale: ScaleMode): void {
     this.scale = scale;
@@ -144,8 +277,12 @@ export class GestureEngine {
     const count = this.strings.length;
     this.strings = [];
     this.previewString = null;
+    this.lastStablePreview = null;
     this.wasPulling = false;
     this.pointerPullStart = null;
+    this.endpointGrabs.clear();
+    this.hoveredEndpoints = [];
+    this.pointerHover = null;
     if (count > 0) {
       this.pushLog(`cleared ${count} strings`, 'empty', 'info', this.lastTimestampMs ?? 0);
     }
@@ -154,15 +291,49 @@ export class GestureEngine {
   public undoString(): void {
     const removed = this.strings.pop();
     if (removed) {
-      this.pushLog(`removed string ${removed.id}`, removed.note.name, 'info', this.lastTimestampMs ?? 0);
+      for (const [handId, grab] of this.endpointGrabs.entries()) {
+        if (grab.stringId === removed.id) {
+          this.endpointGrabs.delete(handId);
+        }
+      }
+      this.pushLog(
+        `removed string ${removed.id}`,
+        removed.note.name,
+        'info',
+        this.lastTimestampMs ?? 0,
+      );
     }
   }
 
   public getSnapshot(): EngineSnapshot {
+    const activeGrabs: ActiveEndpointGrab[] = [];
+    for (const grab of this.endpointGrabs.values()) {
+      const str = this.strings.find((s) => s.id === grab.stringId);
+      if (!str) continue;
+      activeGrabs.push({
+        handId: grab.handId,
+        stringId: grab.stringId,
+        side: grab.side,
+        point: grab.side === 'p1' ? str.p1 : str.p2,
+      });
+    }
+
+    const hovers = [...this.hoveredEndpoints];
+    if (this.pointerHover) {
+      const exists = hovers.some(
+        (h) =>
+          h.stringId === this.pointerHover!.stringId &&
+          h.side === this.pointerHover!.side,
+      );
+      if (!exists) hovers.push(this.pointerHover);
+    }
+
     return {
       strings: this.strings,
       previewString: this.previewString,
       pinchStates: this.latestPinchStates,
+      activeGrabs,
+      hoveredEndpoints: hovers,
       sparks: this.sparks,
       logs: this.logs,
       scale: this.scale,
@@ -188,46 +359,151 @@ export class GestureEngine {
     this.stepPhysics(dtSec);
 
     const activeIds = new Set<string>();
-    const pinchedHands: Array<{ id: string; point: Point }> = [];
+    const freePinchedHands: Array<{
+      id: string;
+      point: Point;
+      stablePoint: Point;
+    }> = [];
     const pinchStates: PinchDebugState[] = [];
+    const hovered: HoveredEndpoint[] = [];
     const plucks: PluckEvent[] = [];
 
     for (const hand of hands) {
       if (hand.landmarks.length < 21) continue;
       activeIds.add(hand.id);
 
+      const { gap: rawGap, pinchOn, pinchOff } = measurePinchGap(hand);
+      const rawPinchPoint = midpoint(hand.landmarks[4], hand.landmarks[8]);
+      const fist = isClosedFist(hand);
+
       let mem = this.handMemory.get(hand.id);
       if (!mem) {
         mem = {
           pinching: false,
-          gap: 1,
+          smoothedGap: rawGap,
+          smoothedPinchPoint: { ...rawPinchPoint },
+          stablePinchPoint: { ...rawPinchPoint },
+          belowOnSinceMs: null,
+          aboveOffSinceMs: null,
           lastSeenMs: timestampMs,
           lastTipPositions: new Map(),
           lastTelemetryLogMs: timestampMs,
         };
         this.handMemory.set(hand.id, mem);
-        this.pushLog(`new hand, ${hand.landmarks.length} points`, 'follow it', 'info', timestampMs);
+        this.pushLog(
+          `new hand, ${hand.landmarks.length} points`,
+          'follow it',
+          'info',
+          timestampMs,
+        );
+      } else {
+        const aGap = ENGINE_CONFIG.GAP_EMA_ALPHA;
+        mem.smoothedGap = mem.smoothedGap * (1 - aGap) + rawGap * aGap;
+
+        const aPt = ENGINE_CONFIG.POINT_EMA_ALPHA;
+        mem.smoothedPinchPoint = {
+          x: mem.smoothedPinchPoint.x * (1 - aPt) + rawPinchPoint.x * aPt,
+          y: mem.smoothedPinchPoint.y * (1 - aPt) + rawPinchPoint.y * aPt,
+        };
       }
 
-      const wrist = hand.landmarks[0];
-      const thumbTip = hand.landmarks[4];
-      const indexTip = hand.landmarks[8];
-      const middleMcp = hand.landmarks[9];
-
-      const palmScale = Math.max(distance(wrist, middleMcp), 1e-4);
-      const gap = distance(thumbTip, indexTip) / palmScale;
-      const pinchPoint = midpoint(thumbTip, indexTip);
-
+      const effectiveGap = fist ? Math.max(mem.smoothedGap, pinchOff + 0.25) : mem.smoothedGap;
       const wasPinching = mem.pinching;
-      if (!wasPinching && gap <= ENGINE_CONFIG.PINCH_ON) {
-        mem.pinching = true;
-        this.pushLog(`fingers touch, gap ${gap.toFixed(2)}`, 'pinch', 'pinch', timestampMs);
-      } else if (wasPinching && gap >= ENGINE_CONFIG.PINCH_OFF) {
-        mem.pinching = false;
-      }
-      mem.gap = gap;
 
-      // Periodic index-tip telemetry line (matches the reel HUD rhythm without flooding)
+      // Debounced hysteresis: prevents 1-frame noise pinches and mid-pull drops
+      if (!wasPinching) {
+        mem.aboveOffSinceMs = null;
+        if (effectiveGap <= pinchOn) {
+          if (mem.belowOnSinceMs === null) {
+            mem.belowOnSinceMs = timestampMs;
+          }
+          if (timestampMs - mem.belowOnSinceMs >= ENGINE_CONFIG.PINCH_CONFIRM_MS) {
+            mem.pinching = true;
+            mem.stablePinchPoint = { ...mem.smoothedPinchPoint };
+            mem.belowOnSinceMs = null;
+            this.pushLog(
+              `fingers touch, gap ${effectiveGap.toFixed(2)}`,
+              'pinch',
+              'pinch',
+              timestampMs,
+            );
+          }
+        } else {
+          mem.belowOnSinceMs = null;
+        }
+      } else {
+        mem.belowOnSinceMs = null;
+        // Freeze stablePinchPoint once fingers begin parting so release doesn't snap away
+        if (effectiveGap <= pinchOn * 1.15) {
+          mem.stablePinchPoint = { ...mem.smoothedPinchPoint };
+        }
+        if (effectiveGap >= pinchOff) {
+          if (mem.aboveOffSinceMs === null) {
+            mem.aboveOffSinceMs = timestampMs;
+          }
+          if (timestampMs - mem.aboveOffSinceMs >= ENGINE_CONFIG.PINCH_RELEASE_MS) {
+            mem.pinching = false;
+            mem.aboveOffSinceMs = null;
+          }
+        } else {
+          mem.aboveOffSinceMs = null;
+        }
+      }
+
+      // Handle endpoint grab / resize when pinching one side of an existing string
+      const justPinched = !wasPinching && mem.pinching;
+      const justReleased = wasPinching && !mem.pinching;
+
+      if (justPinched && !this.wasPulling) {
+        const target = this.findNearestEndpoint(
+          mem.smoothedPinchPoint,
+          ENGINE_CONFIG.ENDPOINT_GRAB_RADIUS_PX,
+          hand.id,
+        );
+        if (target) {
+          const str = this.strings.find((s) => s.id === target.stringId)!;
+          this.endpointGrabs.set(hand.id, {
+            handId: hand.id,
+            stringId: target.stringId,
+            side: target.side,
+            lastNoteName: str.note.name,
+            lastSeenMs: timestampMs,
+          });
+          this.pushLog(
+            `grab string ${this.getStringOrdinal(str.id)} side`,
+            `resize ${str.note.name}`,
+            'pinch',
+            timestampMs,
+          );
+        }
+      }
+
+      const activeGrab = this.endpointGrabs.get(hand.id);
+      if (activeGrab) {
+        if (justReleased || !mem.pinching) {
+          this.releaseEndpointGrab(hand.id, mem.stablePinchPoint, timestampMs);
+        } else {
+          activeGrab.lastSeenMs = timestampMs;
+          this.applyEndpointMove(
+            activeGrab,
+            mem.stablePinchPoint,
+            viewportWidth,
+            timestampMs,
+          );
+        }
+      } else if (!mem.pinching && !this.wasPulling) {
+        // Highlight nearby endpoint when hand hovers close to a string side
+        const near = this.findNearestEndpoint(
+          mem.smoothedPinchPoint,
+          ENGINE_CONFIG.ENDPOINT_HOVER_RADIUS_PX,
+          hand.id,
+        );
+        if (near) {
+          hovered.push(near);
+        }
+      }
+
+      // Periodic index-tip telemetry line
       if (
         timestampMs - mem.lastTelemetryLogMs >= 420 &&
         hand.normalizedLandmarks.length > 8
@@ -235,30 +511,42 @@ export class GestureEngine {
         const normTip = hand.normalizedLandmarks[8];
         this.pushLog(
           `index tip ${normTip.x.toFixed(3)}, ${normTip.y.toFixed(3)}`,
-          `gap ${gap.toFixed(2)}`,
+          `gap ${effectiveGap.toFixed(2)}`,
           'info',
           timestampMs,
         );
         mem.lastTelemetryLogMs = timestampMs;
       }
 
+      const isGrabbingEndpoint = this.endpointGrabs.has(hand.id);
+      const pinchStrength = clamp(
+        (pinchOff + 0.2 - effectiveGap) / (pinchOff + 0.2 - pinchOn),
+        0,
+        1,
+      );
+
       pinchStates.push({
         handId: hand.id,
         pinching: mem.pinching,
-        gap,
-        pinchPoint,
+        gap: effectiveGap,
+        pinchStrength,
+        pinchPoint: mem.smoothedPinchPoint,
+        grabbingEndpoint: isGrabbingEndpoint,
       });
 
-      if (mem.pinching) {
-        pinchedHands.push({ id: hand.id, point: pinchPoint });
+      if (mem.pinching && !isGrabbingEndpoint) {
+        freePinchedHands.push({
+          id: hand.id,
+          point: mem.smoothedPinchPoint,
+          stablePoint: mem.stablePinchPoint,
+        });
       }
 
-      // Check fingertip crossings against anchored strings
+      // Check fingertip crossings against anchored strings (skip while actively grabbing an endpoint)
       const frameGapMs = timestampMs - mem.lastSeenMs;
       if (frameGapMs > 0 && frameGapMs <= ENGINE_CONFIG.MAX_FRAME_DT_MS) {
         for (const tipIdx of ENGINE_CONFIG.STRUM_FINGERTIP_INDICES) {
-          // Do not trigger plucks with the index finger while actively pinching a string
-          if (mem.pinching && tipIdx === 8) {
+          if (isGrabbingEndpoint || (mem.pinching && tipIdx === 8)) {
             mem.lastTipPositions.set(tipIdx, hand.landmarks[tipIdx]);
             continue;
           }
@@ -286,6 +574,15 @@ export class GestureEngine {
       mem.lastSeenMs = timestampMs;
     }
 
+    // Release endpoint grabs if their hand disappeared past grace window
+    for (const [handId, grab] of this.endpointGrabs.entries()) {
+      if (handId === POINTER_HAND_ID) continue;
+      if (!activeIds.has(handId) && timestampMs - grab.lastSeenMs > ENGINE_CONFIG.PULL_DROP_GRACE_MS) {
+        const mem = this.handMemory.get(handId);
+        this.releaseEndpointGrab(handId, mem?.stablePinchPoint ?? null, timestampMs);
+      }
+    }
+
     // Prune stale hands that left the frame for > 600ms
     for (const [id, mem] of this.handMemory.entries()) {
       if (!activeIds.has(id) && timestampMs - mem.lastSeenMs > 600) {
@@ -294,25 +591,66 @@ export class GestureEngine {
     }
 
     this.latestPinchStates = pinchStates;
+    this.hoveredEndpoints = hovered;
 
-    // Two-hand string pulling state machine (only when not mid-mouse-pull)
-    if (!this.pointerPullStart) {
-      if (pinchedHands.length >= 2) {
-        const p1 = pinchedHands[0].point;
-        const p2 = pinchedHands[1].point;
+    // Two-hand string pulling state machine (only when not mid-mouse-pull or grabbing endpoints)
+    if (!this.pointerPullStart && !this.endpointGrabs.has(POINTER_HAND_ID)) {
+      if (freePinchedHands.length >= 2) {
+        const p1 = freePinchedHands[0].stablePoint;
+        const p2 = freePinchedHands[1].stablePoint;
         const lengthPx = distance(p1, p2);
         const note = lengthToNote(lengthPx, viewportWidth, this.scale);
-        this.previewString = { p1, p2, lengthPx, note };
 
         if (!this.wasPulling) {
           this.wasPulling = true;
+          this.pullStartedAtMs = timestampMs;
+          this.pullInitialLengthPx = lengthPx;
           this.pushLog('both hands pinch', 'pull a string', 'pinch', timestampMs);
         }
+
+        this.pullLastTwoHandMs = timestampMs;
+        const heldMs = timestampMs - this.pullStartedAtMs;
+        const stretchDelta = Math.abs(lengthPx - this.pullInitialLengthPx);
+        const holdProgress = clamp(heldMs / ENGINE_CONFIG.MIN_PULL_HOLD_MS, 0, 1);
+        const stretchProgress = clamp(stretchDelta / ENGINE_CONFIG.MIN_PULL_DELTA_PX, 0, 1);
+        const confirmProgress = Math.max(holdProgress, stretchProgress);
+        const ready =
+          lengthPx >= ENGINE_CONFIG.MIN_STRING_LENGTH_PX && confirmProgress >= 1;
+
+        this.previewString = {
+          p1,
+          p2,
+          lengthPx,
+          note,
+          ready,
+          confirmProgress,
+        };
+        if (ready) {
+          this.lastStablePreview = {
+            p1: { ...p1 },
+            p2: { ...p2 },
+            lengthPx,
+            note,
+            ready: true,
+            confirmProgress: 1,
+          };
+        }
       } else if (this.wasPulling) {
-        this.wasPulling = false;
-        if (this.previewString) {
-          this.commitString(this.previewString, timestampMs);
+        // Brief grace period if MediaPipe dropped 1 hand for a single frame while pulling
+        const oneHandMissingBriefly =
+          hands.length < 2 &&
+          timestampMs - this.pullLastTwoHandMs <= ENGINE_CONFIG.PULL_DROP_GRACE_MS;
+
+        if (!oneHandMissingBriefly) {
+          this.wasPulling = false;
+          const candidate = this.lastStablePreview ?? this.previewString;
+          if (candidate && candidate.ready) {
+            this.commitString(candidate, timestampMs);
+          } else if (this.previewString) {
+            this.pushLog('pinch released early', 'cancelled', 'info', timestampMs);
+          }
           this.previewString = null;
+          this.lastStablePreview = null;
         }
       }
     }
@@ -320,39 +658,99 @@ export class GestureEngine {
     return plucks;
   }
 
-  /** Mouse/touch demo mode: start pulling a virtual string from p1. */
+  /** Mouse/touch demo mode: grabs a nearby string side to resize, or starts pulling a new string. */
   public startPointerPull(p: Point, timestampMs: number): void {
+    const near = this.findNearestEndpoint(
+      p,
+      ENGINE_CONFIG.POINTER_GRAB_RADIUS_PX,
+      POINTER_HAND_ID,
+    );
+    if (near) {
+      const str = this.strings.find((s) => s.id === near.stringId)!;
+      this.endpointGrabs.set(POINTER_HAND_ID, {
+        handId: POINTER_HAND_ID,
+        stringId: near.stringId,
+        side: near.side,
+        lastNoteName: str.note.name,
+        lastSeenMs: timestampMs,
+      });
+      this.pointerHover = null;
+      this.pushLog(
+        `grab string ${this.getStringOrdinal(str.id)} side`,
+        `resize ${str.note.name}`,
+        'pinch',
+        timestampMs,
+      );
+      return;
+    }
+
     this.pointerPullStart = p;
     this.previewString = {
       p1: p,
       p2: p,
       lengthPx: 0,
       note: lengthToNote(0, this.lastViewportWidth, this.scale),
+      ready: false,
+      confirmProgress: 0,
     };
     this.pushLog('pointer drag', 'pull a string', 'pinch', timestampMs);
   }
 
-  /** Mouse/touch demo mode: stretch preview string to p2. */
-  public updatePointerPull(p: Point, viewportWidth: number): void {
-    if (!this.pointerPullStart) return;
+  /** Mouse/touch demo mode: updates either an active endpoint resize or a new string preview. */
+  public updatePointerPull(p: Point, viewportWidth: number, timestampMs = 0): void {
     this.lastViewportWidth = viewportWidth;
+
+    const grab = this.endpointGrabs.get(POINTER_HAND_ID);
+    if (grab) {
+      const ts = timestampMs || (this.lastTimestampMs ?? 0);
+      grab.lastSeenMs = ts;
+      this.applyEndpointMove(grab, p, viewportWidth, ts);
+      return;
+    }
+
+    if (!this.pointerPullStart) return;
     const lengthPx = distance(this.pointerPullStart, p);
     const note = lengthToNote(lengthPx, viewportWidth, this.scale);
+    const ready = lengthPx >= ENGINE_CONFIG.MIN_STRING_LENGTH_PX;
     this.previewString = {
       p1: this.pointerPullStart,
       p2: p,
       lengthPx,
       note,
+      ready,
+      confirmProgress: ready ? 1 : clamp(lengthPx / ENGINE_CONFIG.MIN_STRING_LENGTH_PX, 0, 1),
     };
   }
 
-  /** Mouse/touch demo mode: release pointer to anchor the string. */
+  /** Mouse/touch demo mode: finishes endpoint resize or anchors the new string. */
   public endPointerPull(timestampMs: number): VirtualString | null {
+    const grab = this.endpointGrabs.get(POINTER_HAND_ID);
+    if (grab) {
+      const str = this.strings.find((s) => s.id === grab.stringId) ?? null;
+      this.releaseEndpointGrab(POINTER_HAND_ID, null, timestampMs);
+      return str;
+    }
+
     this.pointerPullStart = null;
     if (!this.previewString) return null;
-    const committed = this.commitString(this.previewString, timestampMs);
+    const committed = this.previewString.ready
+      ? this.commitString(this.previewString, timestampMs)
+      : null;
     this.previewString = null;
     return committed;
+  }
+
+  /** Mouse/touch demo mode: updates endpoint hover indicator when moving cursor. */
+  public hoverPointer(p: Point | null): void {
+    if (!p || this.pointerPullStart || this.endpointGrabs.has(POINTER_HAND_ID)) {
+      this.pointerHover = null;
+      return;
+    }
+    this.pointerHover = this.findNearestEndpoint(
+      p,
+      ENGINE_CONFIG.POINTER_GRAB_RADIUS_PX + 10,
+      POINTER_HAND_ID,
+    );
   }
 
   /** Mouse/touch demo mode: swipe cursor across anchored strings to strum. */
@@ -363,16 +761,17 @@ export class GestureEngine {
     timestampMs: number,
     viewportWidth: number,
   ): PluckEvent[] {
-    if (this.pointerPullStart) return [];
+    if (this.pointerPullStart || this.endpointGrabs.has(POINTER_HAND_ID)) {
+      return [];
+    }
     const safeDt = Math.max(4, Math.min(dtMs, ENGINE_CONFIG.MAX_FRAME_DT_MS));
     return this.checkSegmentPlucks(prev, curr, safeDt, timestampMs, viewportWidth);
   }
 
-  /** Advances string oscillation & spark particles (also usable in demo mode without hands). */
+  /** Advances string oscillation & spark particles. */
   public stepPhysics(dtSec: number): void {
     for (const s of this.strings) {
       if (s.amplitude > 0.05) {
-        // Higher-pitched strings visibly vibrate slightly faster
         const angularFreq = 36 + (s.note.midi - 48) * 1.4;
         s.phase += angularFreq * dtSec;
         s.amplitude *= Math.exp(-4.6 * dtSec);
@@ -400,6 +799,131 @@ export class GestureEngine {
     }
   }
 
+  private getStringOrdinal(stringId: number): number {
+    const idx = this.strings.findIndex((s) => s.id === stringId);
+    return idx >= 0 ? idx + 1 : stringId;
+  }
+
+  private findNearestEndpoint(
+    point: Point,
+    maxRadiusPx: number,
+    requestingHandId: string,
+  ): HoveredEndpoint | null {
+    let best: HoveredEndpoint | null = null;
+    let bestDist = maxRadiusPx;
+
+    for (const s of this.strings) {
+      for (const side of ['p1', 'p2'] as const) {
+        // Don't steal an endpoint another hand is already actively holding
+        let heldByOther = false;
+        for (const [handId, grab] of this.endpointGrabs.entries()) {
+          if (
+            handId !== requestingHandId &&
+            grab.stringId === s.id &&
+            grab.side === side
+          ) {
+            heldByOther = true;
+            break;
+          }
+        }
+        if (heldByOther) continue;
+
+        const ep = side === 'p1' ? s.p1 : s.p2;
+        const d = distance(point, ep);
+        if (d <= bestDist) {
+          bestDist = d;
+          best = { stringId: s.id, side, point: ep };
+        }
+      }
+    }
+
+    return best;
+  }
+
+  private applyEndpointMove(
+    grab: InternalEndpointGrab,
+    targetPoint: Point,
+    viewportWidth: number,
+    timestampMs: number,
+  ): void {
+    const str = this.strings.find((s) => s.id === grab.stringId);
+    if (!str) {
+      this.endpointGrabs.delete(grab.handId);
+      return;
+    }
+
+    const anchor = grab.side === 'p1' ? str.p2 : str.p1;
+    const dx = targetPoint.x - anchor.x;
+    const dy = targetPoint.y - anchor.y;
+    const rawDist = Math.hypot(dx, dy);
+
+    let nextPoint: Point;
+    if (rawDist < ENGINE_CONFIG.MIN_STRING_LENGTH_PX) {
+      // Clamp to minimum playable length along the pull direction so the string never collapses
+      const prevMoving = grab.side === 'p1' ? str.p1 : str.p2;
+      const fallbackDx = prevMoving.x - anchor.x;
+      const fallbackDy = prevMoving.y - anchor.y;
+      const dirX = rawDist > 1e-3 ? dx / rawDist : fallbackDx / Math.max(Math.hypot(fallbackDx, fallbackDy), 1);
+      const dirY = rawDist > 1e-3 ? dy / rawDist : fallbackDy / Math.max(Math.hypot(fallbackDx, fallbackDy), 1);
+      nextPoint = {
+        x: anchor.x + dirX * ENGINE_CONFIG.MIN_STRING_LENGTH_PX,
+        y: anchor.y + dirY * ENGINE_CONFIG.MIN_STRING_LENGTH_PX,
+      };
+    } else {
+      nextPoint = { x: targetPoint.x, y: targetPoint.y };
+    }
+
+    if (grab.side === 'p1') {
+      str.p1 = nextPoint;
+    } else {
+      str.p2 = nextPoint;
+    }
+
+    str.lengthPx = distance(str.p1, str.p2);
+    const nextNote = lengthToNote(str.lengthPx, viewportWidth, this.scale);
+    str.note = nextNote;
+    str.glow = Math.max(str.glow, 0.45);
+
+    if (nextNote.name !== grab.lastNoteName) {
+      grab.lastNoteName = nextNote.name;
+      str.glow = 0.85;
+      this.pushLog(
+        `resize ${Math.round(str.lengthPx)} px`,
+        `string ${this.getStringOrdinal(str.id)} -> ${nextNote.name}`,
+        'create',
+        timestampMs,
+      );
+    }
+  }
+
+  private releaseEndpointGrab(
+    handId: string,
+    finalStablePoint: Point | null,
+    timestampMs: number,
+  ): void {
+    const grab = this.endpointGrabs.get(handId);
+    if (!grab) return;
+    this.endpointGrabs.delete(handId);
+
+    const str = this.strings.find((s) => s.id === grab.stringId);
+    if (!str) return;
+
+    if (finalStablePoint) {
+      this.applyEndpointMove(grab, finalStablePoint, this.lastViewportWidth, timestampMs);
+    }
+
+    // Small settle vibration + grace window so releasing fingers don't false-pluck
+    str.amplitude = Math.max(str.amplitude, 4);
+    str.glow = 0.75;
+    str.lastPluckMs = Math.max(str.lastPluckMs, timestampMs);
+    this.pushLog(
+      `set side, ${Math.round(str.lengthPx)} px`,
+      `string ${this.getStringOrdinal(str.id)} is ${str.note.name}`,
+      'create',
+      timestampMs,
+    );
+  }
+
   private commitString(preview: PreviewString, timestampMs: number): VirtualString | null {
     if (preview.lengthPx < ENGINE_CONFIG.MIN_STRING_LENGTH_PX) {
       return null;
@@ -417,7 +941,7 @@ export class GestureEngine {
       note: preview.note,
       createdAtMs: timestampMs,
       lastPluckMs: -Infinity,
-      amplitude: 6, // tiny snap-in settle vibration
+      amplitude: 6,
       phase: 0,
       pluckT: 0.5,
       direction: 1,

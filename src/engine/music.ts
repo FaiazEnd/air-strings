@@ -64,7 +64,7 @@ export function lengthToNote(
   scale: ScaleMode,
 ): NoteInfo {
   const notes = SCALES[scale];
-  const minLen = Math.max(90, viewportWidth * 0.11);
+  const minLen = Math.max(70, viewportWidth * 0.08);
   const maxLen = Math.max(420, viewportWidth * 0.56);
 
   const normalizedLength = clamp((lengthPx - minLen) / (maxLen - minLen), 0, 1);

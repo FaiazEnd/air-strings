@@ -28,8 +28,8 @@ Open `http://localhost:5173`, click **Start Camera & Audio**, and allow webcam a
 
 | Action / Key | Behavior |
 | :--- | :--- |
-| **Both hands pinch** | Stretch a live preview string between both hands |
-| **Release pinch** | Anchor the string in mid-air at its mapped note |
+| **Both hands pinch & pull** | Stretch a live preview string between both hands; release once glowing solid to anchor |
+| **Pinch either end pin** | Grab one side of an existing string to shorten, lengthen, or retune it live (even while plucking with your other hand) |
 | **Flick fingertip across string** | Pluck / strum the string (velocity controls volume & tone) |
 | **`1` / `2` / `3`** | Switch scale: `Pentatonic` / `Major` / `Chromatic` |
 | **`Z`** | Undo (remove the most recently created string) |
@@ -37,7 +37,7 @@ Open `http://localhost:5173`, click **Start Camera & Audio**, and allow webcam a
 | **`F`** | Toggle face landmarks overlay |
 | **`H`** | Toggle Live Tracking HUD |
 | **`M`** | Mute / unmute audio |
-| **Mouse Demo Mode** | Click & drag anywhere to pull and anchor a string; move cursor swiftly across strings to strum |
+| **Mouse Demo Mode** | Drag empty space to pull a new string · Drag either end pin of a string to shorten/retune it · Swipe swiftly across strings to strum |
 
 ## Architecture
 

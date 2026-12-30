@@ -131,7 +131,7 @@ async function startCameraMode(): Promise<void> {
     mode = 'camera';
     updateModeUI();
     enterStage();
-    showHint('Pinch with BOTH hands to pull a string, let go to anchor, flick to play');
+    showHint('Pinch BOTH hands to pull a string · Pinch either side pin to shorten/tune · Flick to play', 5500);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     startStatus.textContent = `Camera error: ${message} — You can still use Mouse Demo mode.`;
@@ -147,7 +147,7 @@ async function startDemoMode(): Promise<void> {
   updateModeUI();
   enterStage();
   seedDemoStrings();
-  showHint('Demo mode: Drag anywhere to pull a string · Swipe swiftly across strings to strum', 5000);
+  showHint('Demo mode: Drag empty space for a new string · Drag any end pin to shorten/tune · Swipe to strum', 5500);
 }
 
 function stopCameraStream(): void {
@@ -317,11 +317,14 @@ canvas.addEventListener('pointermove', (e) => {
   const now = performance.now();
 
   if (isDraggingString) {
-    engine.updatePointerPull(pt, viewportWidth);
-  } else if (demoPointer && lastPointerTime > 0) {
-    const dtMs = now - lastPointerTime;
-    const plucks = engine.swipePointer(demoPointer, pt, dtMs, now, viewportWidth);
-    triggerPlucks(plucks);
+    engine.updatePointerPull(pt, viewportWidth, now);
+  } else {
+    engine.hoverPointer(pt);
+    if (demoPointer && lastPointerTime > 0) {
+      const dtMs = now - lastPointerTime;
+      const plucks = engine.swipePointer(demoPointer, pt, dtMs, now, viewportWidth);
+      triggerPlucks(plucks);
+    }
   }
 
   demoPointer = pt;
@@ -340,5 +343,8 @@ function finishPointerDrag(e: PointerEvent): void {
 canvas.addEventListener('pointerup', finishPointerDrag);
 canvas.addEventListener('pointercancel', finishPointerDrag);
 canvas.addEventListener('pointerleave', () => {
-  if (!isDraggingString) demoPointer = null;
+  if (!isDraggingString) {
+    demoPointer = null;
+    engine.hoverPointer(null);
+  }
 });
