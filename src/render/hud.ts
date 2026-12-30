@@ -72,11 +72,17 @@ export function drawLiveTrackingHud(
   ctx.textAlign = 'left';
   ctx.fillStyle = '#d4dce9';
   const faceStr = snapshot.faceCount > 0 ? String(snapshot.faceCount) : '-';
+  const gapSummary =
+    snapshot.pinchStates.length > 0
+      ? snapshot.pinchStates
+          .map((p) => `${p.gap.toFixed(2)}${p.pinching ? '*' : ''}`)
+          .join(' ')
+      : '-';
   const statsLine =
     stats.mode === 'demo'
       ? `mode demo   strings ${snapshot.strings.length}   scale ${snapshot.scale}`
-      : `hands ${snapshot.handCount}   points ${snapshot.pointCount}   face ${faceStr}   strings ${snapshot.strings.length}`;
-  ctx.fillText(statsLine, x + padX, statsY);
+      : `hands ${snapshot.handCount}  gap ${gapSummary}  face ${faceStr}  strings ${snapshot.strings.length}`;
+  ctx.fillText(statsLine, x + padX, statsY, boxW - padX * 2);
 
   // Subtle divider under stats
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';

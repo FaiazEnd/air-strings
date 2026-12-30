@@ -8,14 +8,14 @@ export interface Point3D {
 }
 
 export interface TrackedHand {
-  /** Stable slot/handedness identifier (e.g. 'Left', 'Right'). */
+  /** Stable slot/spatial identifier (e.g. 'hand-0', 'hand-1', 'Left', 'Right'). */
   id: string;
   handedness: 'Left' | 'Right';
   /** 21 landmarks in canvas pixel coordinates (already mirrored). */
   landmarks: Point[];
   /** 21 landmarks normalized in [0, 1] space (already mirrored). */
   normalizedLandmarks: Point[];
-  /** Optional 21 3D world landmarks in meters (perspective-invariant pinch accuracy). */
+  /** Optional 21 3D world landmarks (retained for extensibility). */
   worldLandmarks?: Point3D[];
 }
 
@@ -34,10 +34,8 @@ export interface PreviewString {
   p2: Point;
   lengthPx: number;
   note: NoteInfo;
-  /** True once the pull meets minimum length and hold/stretch intent criteria. */
+  /** True when the string has enough span to anchor cleanly upon release. */
   ready: boolean;
-  /** Progress [0, 1] toward intentional pull confirmation. */
-  confirmProgress: number;
 }
 
 export interface VirtualString {
@@ -102,7 +100,7 @@ export interface HudLogEntry {
 export interface PinchDebugState {
   handId: string;
   pinching: boolean;
-  /** Smoothed scale-invariant pinch gap. */
+  /** Smoothed scale-invariant 2D pinch gap. */
   gap: number;
   /** Normalized closeness [0, 1] where 1 = firmly pinched, 0 = open. */
   pinchStrength: number;
@@ -129,11 +127,9 @@ interface InternalHandMemory {
   pinching: boolean;
   smoothedGap: number;
   smoothedPinchPoint: Point;
-  /** Last rock-steady pinch point while firmly pinched (prevents opening-finger snap). */
-  stablePinchPoint: Point;
-  /** Timestamp when gap first stayed below pinchOn (for confirm debounce). */
+  /** Last position while firmly pinched (used ONLY at commit to cancel opening-finger jerk). */
+  firmPinchPoint: Point;
   belowOnSinceMs: number | null;
-  /** Timestamp when gap first stayed above pinchOff (for release debounce). */
   aboveOffSinceMs: number | null;
   lastSeenMs: number;
   lastTipPositions: Map<number, Point>;
@@ -149,26 +145,21 @@ interface InternalEndpointGrab {
 }
 
 export const ENGINE_CONFIG = {
-  // 2D normalized pinch thresholds (thumb-index / palmScale)
-  PINCH_ON_2D: 0.26,
-  PINCH_OFF_2D: 0.36,
-  // 3D world-coordinate thresholds (slightly wider because fingertip bone centers sit ~1.5cm apart on touch)
-  PINCH_ON_3D: 0.34,
-  PINCH_OFF_3D: 0.46,
-  // Temporal smoothing & debounce for intentional pinches
-  GAP_EMA_ALPHA: 0.48,
-  POINT_EMA_ALPHA: 0.55,
-  PINCH_CONFIRM_MS: 55,
-  PINCH_RELEASE_MS: 85,
-  // Intentional two-hand string pull qualification
-  MIN_STRING_LENGTH_PX: 65,
-  MIN_PULL_HOLD_MS: 140,
-  MIN_PULL_DELTA_PX: 22,
-  PULL_DROP_GRACE_MS: 140,
-  // Pinch-to-resize existing string endpoints
-  ENDPOINT_GRAB_RADIUS_PX: 54,
-  ENDPOINT_HOVER_RADIUS_PX: 68,
-  POINTER_GRAB_RADIUS_PX: 32,
+  // Responsive 2D scale-invariant pinch thresholds (avoids noisy monocular Z-depth error)
+  PINCH_ON: 0.34,
+  PINCH_OFF: 0.48,
+  // Light smoothing & short debounce for snappy, reliable pinch control
+  GAP_EMA_ALPHA: 0.58,
+  POINT_EMA_ALPHA: 0.68,
+  PINCH_CONFIRM_MS: 20,
+  PINCH_RELEASE_MS: 75,
+  // String spans & tracking grace
+  MIN_STRING_LENGTH_PX: 30,
+  PULL_DROP_GRACE_MS: 150,
+  // Deliberate endpoint grab radius (won't hijack two-hand mid-air string pulls)
+  ENDPOINT_GRAB_RADIUS_PX: 36,
+  ENDPOINT_HOVER_RADIUS_PX: 50,
+  POINTER_GRAB_RADIUS_PX: 30,
   // Plucking & limits
   MAX_STRINGS: 12,
   MIN_FLICK_SPEED_PX_S: 220,
@@ -181,58 +172,22 @@ export const ENGINE_CONFIG = {
 
 const POINTER_HAND_ID = '__pointer__';
 
-function distance3D(a: Point3D, b: Point3D): number {
-  return Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z);
-}
-
 /**
- * Rejects a tightly clenched fist where index, middle, and ring tips are all curled
- * back toward the wrist behind their PIP joints. Allows both open "OK" pinches and
- * curled-finger "guitar pick" pinches.
+ * Computes a tilt-resistant 2D pinch gap between thumb tip (4) and index tip (8) / DIP (7),
+ * normalized against palm scale (max of wrist->middleMCP, wrist->indexMCP, knuckle width).
+ * Catching both tip-to-tip and pad-to-pad contact avoids false drops on real webcams.
  */
-function isClosedFist(hand: TrackedHand): boolean {
-  if (hand.worldLandmarks && hand.worldLandmarks.length >= 21) {
-    const w = hand.worldLandmarks;
-    const indexCurled = distance3D(w[8], w[0]) < distance3D(w[6], w[0]) * 0.92;
-    const middleCurled = distance3D(w[12], w[0]) < distance3D(w[10], w[0]) * 0.95;
-    const ringCurled = distance3D(w[16], w[0]) < distance3D(w[14], w[0]) * 0.95;
-    return indexCurled && middleCurled && ringCurled;
-  }
+function measurePinchGap2D(hand: TrackedHand): number {
   const lm = hand.landmarks;
-  if (lm.length < 21) return false;
-  const indexCurled = distance(lm[8], lm[0]) < distance(lm[6], lm[0]) * 0.9;
-  const middleCurled = distance(lm[12], lm[0]) < distance(lm[10], lm[0]) * 0.95;
-  const ringCurled = distance(lm[16], lm[0]) < distance(lm[14], lm[0]) * 0.95;
-  return indexCurled && middleCurled && ringCurled;
-}
-
-function measurePinchGap(hand: TrackedHand): {
-  gap: number;
-  pinchOn: number;
-  pinchOff: number;
-} {
-  if (hand.worldLandmarks && hand.worldLandmarks.length >= 21) {
-    const w = hand.worldLandmarks;
-    const palmScale = Math.max(
-      distance3D(w[0], w[9]),
-      distance3D(w[5], w[17]),
-      1e-4,
-    );
-    return {
-      gap: distance3D(w[4], w[8]) / palmScale,
-      pinchOn: ENGINE_CONFIG.PINCH_ON_3D,
-      pinchOff: ENGINE_CONFIG.PINCH_OFF_3D,
-    };
-  }
-
-  const lm = hand.landmarks;
-  // Max of wrist->middleMCP and palm knuckle width stays stable under hand tilt
-  const palmScale = Math.max(distance(lm[0], lm[9]), distance(lm[5], lm[17]), 1e-4);
-  return {
-    gap: distance(lm[4], lm[8]) / palmScale,
-    pinchOn: ENGINE_CONFIG.PINCH_ON_2D,
-    pinchOff: ENGINE_CONFIG.PINCH_OFF_2D,
-  };
+  const palmScale = Math.max(
+    distance(lm[0], lm[9]),
+    distance(lm[0], lm[5]),
+    distance(lm[5], lm[17]),
+    1e-4,
+  );
+  const tipDist = distance(lm[4], lm[8]);
+  const padDist = distance(lm[4], lm[7]) * 1.15;
+  return Math.min(tipDist, padDist) / palmScale;
 }
 
 export class GestureEngine {
@@ -248,10 +203,8 @@ export class GestureEngine {
 
   // Two-hand pull state
   private wasPulling = false;
-  private pullStartedAtMs = 0;
-  private pullInitialLengthPx = 0;
   private pullLastTwoHandMs = 0;
-  private lastStablePreview: PreviewString | null = null;
+  private lastFirmPreview: PreviewString | null = null;
 
   private lastTimestampMs: number | null = null;
   private lastViewportWidth = 1280;
@@ -277,7 +230,7 @@ export class GestureEngine {
     const count = this.strings.length;
     this.strings = [];
     this.previewString = null;
-    this.lastStablePreview = null;
+    this.lastFirmPreview = null;
     this.wasPulling = false;
     this.pointerPullStart = null;
     this.endpointGrabs.clear();
@@ -359,22 +312,17 @@ export class GestureEngine {
     this.stepPhysics(dtSec);
 
     const activeIds = new Set<string>();
-    const freePinchedHands: Array<{
-      id: string;
-      point: Point;
-      stablePoint: Point;
-    }> = [];
-    const pinchStates: PinchDebugState[] = [];
-    const hovered: HoveredEndpoint[] = [];
+    const justPinchedHands: string[] = [];
+    const justReleasedHands = new Set<string>();
     const plucks: PluckEvent[] = [];
 
+    // Pass 1: Update smoothing & pinch state for every visible hand first
     for (const hand of hands) {
       if (hand.landmarks.length < 21) continue;
       activeIds.add(hand.id);
 
-      const { gap: rawGap, pinchOn, pinchOff } = measurePinchGap(hand);
+      const rawGap = measurePinchGap2D(hand);
       const rawPinchPoint = midpoint(hand.landmarks[4], hand.landmarks[8]);
-      const fist = isClosedFist(hand);
 
       let mem = this.handMemory.get(hand.id);
       if (!mem) {
@@ -382,7 +330,7 @@ export class GestureEngine {
           pinching: false,
           smoothedGap: rawGap,
           smoothedPinchPoint: { ...rawPinchPoint },
-          stablePinchPoint: { ...rawPinchPoint },
+          firmPinchPoint: { ...rawPinchPoint },
           belowOnSinceMs: null,
           aboveOffSinceMs: null,
           lastSeenMs: timestampMs,
@@ -407,22 +355,22 @@ export class GestureEngine {
         };
       }
 
-      const effectiveGap = fist ? Math.max(mem.smoothedGap, pinchOff + 0.25) : mem.smoothedGap;
       const wasPinching = mem.pinching;
+      const gap = mem.smoothedGap;
 
-      // Debounced hysteresis: prevents 1-frame noise pinches and mid-pull drops
       if (!wasPinching) {
         mem.aboveOffSinceMs = null;
-        if (effectiveGap <= pinchOn) {
+        if (gap <= ENGINE_CONFIG.PINCH_ON) {
           if (mem.belowOnSinceMs === null) {
             mem.belowOnSinceMs = timestampMs;
           }
           if (timestampMs - mem.belowOnSinceMs >= ENGINE_CONFIG.PINCH_CONFIRM_MS) {
             mem.pinching = true;
-            mem.stablePinchPoint = { ...mem.smoothedPinchPoint };
+            mem.firmPinchPoint = { ...mem.smoothedPinchPoint };
             mem.belowOnSinceMs = null;
+            justPinchedHands.push(hand.id);
             this.pushLog(
-              `fingers touch, gap ${effectiveGap.toFixed(2)}`,
+              `fingers touch, gap ${gap.toFixed(2)}`,
               'pinch',
               'pinch',
               timestampMs,
@@ -433,28 +381,50 @@ export class GestureEngine {
         }
       } else {
         mem.belowOnSinceMs = null;
-        // Freeze stablePinchPoint once fingers begin parting so release doesn't snap away
-        if (effectiveGap <= pinchOn * 1.15) {
-          mem.stablePinchPoint = { ...mem.smoothedPinchPoint };
-        }
-        if (effectiveGap >= pinchOff) {
+        // Keep firmPinchPoint updated while fingers aren't actively opening to release
+        if (gap < ENGINE_CONFIG.PINCH_OFF) {
+          mem.firmPinchPoint = { ...mem.smoothedPinchPoint };
+          mem.aboveOffSinceMs = null;
+        } else {
           if (mem.aboveOffSinceMs === null) {
             mem.aboveOffSinceMs = timestampMs;
           }
           if (timestampMs - mem.aboveOffSinceMs >= ENGINE_CONFIG.PINCH_RELEASE_MS) {
             mem.pinching = false;
             mem.aboveOffSinceMs = null;
+            justReleasedHands.add(hand.id);
           }
-        } else {
-          mem.aboveOffSinceMs = null;
         }
       }
+    }
 
-      // Handle endpoint grab / resize when pinching one side of an existing string
-      const justPinched = !wasPinching && mem.pinching;
-      const justReleased = wasPinching && !mem.pinching;
+    // Count how many hands are currently pinched in total
+    let totalPinchedCount = 0;
+    for (const hand of hands) {
+      if (this.handMemory.get(hand.id)?.pinching) totalPinchedCount++;
+    }
 
-      if (justPinched && !this.wasPulling) {
+    const freePinchedHands: Array<{
+      id: string;
+      livePoint: Point;
+      firmPoint: Point;
+      isFirm: boolean;
+    }> = [];
+    const pinchStates: PinchDebugState[] = [];
+    const hovered: HoveredEndpoint[] = [];
+
+    // Pass 2: Endpoint grabbing, hover highlights, strumming, and collecting free pinched hands
+    for (const hand of hands) {
+      if (hand.landmarks.length < 21) continue;
+      const mem = this.handMemory.get(hand.id)!;
+
+      // Single-hand pinch directly on an existing string end pin -> grab & shorten/retune it!
+      // If both hands are already pinching simultaneously (and neither is grabbing), prioritize creating a new string.
+      if (
+        justPinchedHands.includes(hand.id) &&
+        !this.wasPulling &&
+        totalPinchedCount === 1
+      ) {
         const target = this.findNearestEndpoint(
           mem.smoothedPinchPoint,
           ENGINE_CONFIG.ENDPOINT_GRAB_RADIUS_PX,
@@ -480,19 +450,19 @@ export class GestureEngine {
 
       const activeGrab = this.endpointGrabs.get(hand.id);
       if (activeGrab) {
-        if (justReleased || !mem.pinching) {
-          this.releaseEndpointGrab(hand.id, mem.stablePinchPoint, timestampMs);
+        if (justReleasedHands.has(hand.id) || !mem.pinching) {
+          this.releaseEndpointGrab(hand.id, mem.firmPinchPoint, timestampMs);
         } else {
           activeGrab.lastSeenMs = timestampMs;
+          // Follow LIVE smoothedPinchPoint smoothly while pinched so resizing never freezes
           this.applyEndpointMove(
             activeGrab,
-            mem.stablePinchPoint,
+            mem.smoothedPinchPoint,
             viewportWidth,
             timestampMs,
           );
         }
       } else if (!mem.pinching && !this.wasPulling) {
-        // Highlight nearby endpoint when hand hovers close to a string side
         const near = this.findNearestEndpoint(
           mem.smoothedPinchPoint,
           ENGINE_CONFIG.ENDPOINT_HOVER_RADIUS_PX,
@@ -511,7 +481,7 @@ export class GestureEngine {
         const normTip = hand.normalizedLandmarks[8];
         this.pushLog(
           `index tip ${normTip.x.toFixed(3)}, ${normTip.y.toFixed(3)}`,
-          `gap ${effectiveGap.toFixed(2)}`,
+          `gap ${mem.smoothedGap.toFixed(2)}`,
           'info',
           timestampMs,
         );
@@ -520,7 +490,8 @@ export class GestureEngine {
 
       const isGrabbingEndpoint = this.endpointGrabs.has(hand.id);
       const pinchStrength = clamp(
-        (pinchOff + 0.2 - effectiveGap) / (pinchOff + 0.2 - pinchOn),
+        (ENGINE_CONFIG.PINCH_OFF + 0.18 - mem.smoothedGap) /
+          (ENGINE_CONFIG.PINCH_OFF + 0.18 - ENGINE_CONFIG.PINCH_ON),
         0,
         1,
       );
@@ -528,7 +499,7 @@ export class GestureEngine {
       pinchStates.push({
         handId: hand.id,
         pinching: mem.pinching,
-        gap: effectiveGap,
+        gap: mem.smoothedGap,
         pinchStrength,
         pinchPoint: mem.smoothedPinchPoint,
         grabbingEndpoint: isGrabbingEndpoint,
@@ -537,12 +508,13 @@ export class GestureEngine {
       if (mem.pinching && !isGrabbingEndpoint) {
         freePinchedHands.push({
           id: hand.id,
-          point: mem.smoothedPinchPoint,
-          stablePoint: mem.stablePinchPoint,
+          livePoint: mem.smoothedPinchPoint,
+          firmPoint: mem.firmPinchPoint,
+          isFirm: mem.smoothedGap < ENGINE_CONFIG.PINCH_OFF,
         });
       }
 
-      // Check fingertip crossings against anchored strings (skip while actively grabbing an endpoint)
+      // Check fingertip crossings against anchored strings
       const frameGapMs = timestampMs - mem.lastSeenMs;
       if (frameGapMs > 0 && frameGapMs <= ENGINE_CONFIG.MAX_FRAME_DT_MS) {
         for (const tipIdx of ENGINE_CONFIG.STRUM_FINGERTIP_INDICES) {
@@ -577,9 +549,12 @@ export class GestureEngine {
     // Release endpoint grabs if their hand disappeared past grace window
     for (const [handId, grab] of this.endpointGrabs.entries()) {
       if (handId === POINTER_HAND_ID) continue;
-      if (!activeIds.has(handId) && timestampMs - grab.lastSeenMs > ENGINE_CONFIG.PULL_DROP_GRACE_MS) {
+      if (
+        !activeIds.has(handId) &&
+        timestampMs - grab.lastSeenMs > ENGINE_CONFIG.PULL_DROP_GRACE_MS
+      ) {
         const mem = this.handMemory.get(handId);
-        this.releaseEndpointGrab(handId, mem?.stablePinchPoint ?? null, timestampMs);
+        this.releaseEndpointGrab(handId, mem?.firmPinchPoint ?? null, timestampMs);
       }
     }
 
@@ -593,46 +568,43 @@ export class GestureEngine {
     this.latestPinchStates = pinchStates;
     this.hoveredEndpoints = hovered;
 
-    // Two-hand string pulling state machine (only when not mid-mouse-pull or grabbing endpoints)
+    // Two-hand string pulling:
+    // Whenever BOTH hands are pinched at ANY distance, immediately show a live string
+    // between them and let the user freely stretch or shorten it until release.
     if (!this.pointerPullStart && !this.endpointGrabs.has(POINTER_HAND_ID)) {
       if (freePinchedHands.length >= 2) {
-        const p1 = freePinchedHands[0].stablePoint;
-        const p2 = freePinchedHands[1].stablePoint;
+        const h1 = freePinchedHands[0];
+        const h2 = freePinchedHands[1];
+        const p1 = h1.livePoint;
+        const p2 = h2.livePoint;
         const lengthPx = distance(p1, p2);
         const note = lengthToNote(lengthPx, viewportWidth, this.scale);
 
         if (!this.wasPulling) {
           this.wasPulling = true;
-          this.pullStartedAtMs = timestampMs;
-          this.pullInitialLengthPx = lengthPx;
           this.pushLog('both hands pinch', 'pull a string', 'pinch', timestampMs);
         }
 
         this.pullLastTwoHandMs = timestampMs;
-        const heldMs = timestampMs - this.pullStartedAtMs;
-        const stretchDelta = Math.abs(lengthPx - this.pullInitialLengthPx);
-        const holdProgress = clamp(heldMs / ENGINE_CONFIG.MIN_PULL_HOLD_MS, 0, 1);
-        const stretchProgress = clamp(stretchDelta / ENGINE_CONFIG.MIN_PULL_DELTA_PX, 0, 1);
-        const confirmProgress = Math.max(holdProgress, stretchProgress);
-        const ready =
-          lengthPx >= ENGINE_CONFIG.MIN_STRING_LENGTH_PX && confirmProgress >= 1;
+        const ready = lengthPx >= ENGINE_CONFIG.MIN_STRING_LENGTH_PX;
 
         this.previewString = {
-          p1,
-          p2,
+          p1: { ...p1 },
+          p2: { ...p2 },
           lengthPx,
           note,
           ready,
-          confirmProgress,
         };
-        if (ready) {
-          this.lastStablePreview = {
-            p1: { ...p1 },
-            p2: { ...p2 },
-            lengthPx,
-            note,
-            ready: true,
-            confirmProgress: 1,
+
+        // Snapshot firm positions while neither hand is mid-release so letting go anchors cleanly
+        if (h1.isFirm && h2.isFirm) {
+          const firmLen = distance(h1.firmPoint, h2.firmPoint);
+          this.lastFirmPreview = {
+            p1: { ...h1.firmPoint },
+            p2: { ...h2.firmPoint },
+            lengthPx: firmLen,
+            note: lengthToNote(firmLen, viewportWidth, this.scale),
+            ready: firmLen >= ENGINE_CONFIG.MIN_STRING_LENGTH_PX,
           };
         }
       } else if (this.wasPulling) {
@@ -643,14 +615,12 @@ export class GestureEngine {
 
         if (!oneHandMissingBriefly) {
           this.wasPulling = false;
-          const candidate = this.lastStablePreview ?? this.previewString;
-          if (candidate && candidate.ready) {
+          const candidate = this.lastFirmPreview ?? this.previewString;
+          if (candidate && candidate.lengthPx >= ENGINE_CONFIG.MIN_STRING_LENGTH_PX) {
             this.commitString(candidate, timestampMs);
-          } else if (this.previewString) {
-            this.pushLog('pinch released early', 'cancelled', 'info', timestampMs);
           }
           this.previewString = null;
-          this.lastStablePreview = null;
+          this.lastFirmPreview = null;
         }
       }
     }
@@ -691,7 +661,6 @@ export class GestureEngine {
       lengthPx: 0,
       note: lengthToNote(0, this.lastViewportWidth, this.scale),
       ready: false,
-      confirmProgress: 0,
     };
     this.pushLog('pointer drag', 'pull a string', 'pinch', timestampMs);
   }
@@ -711,14 +680,12 @@ export class GestureEngine {
     if (!this.pointerPullStart) return;
     const lengthPx = distance(this.pointerPullStart, p);
     const note = lengthToNote(lengthPx, viewportWidth, this.scale);
-    const ready = lengthPx >= ENGINE_CONFIG.MIN_STRING_LENGTH_PX;
     this.previewString = {
       p1: this.pointerPullStart,
       p2: p,
       lengthPx,
       note,
-      ready,
-      confirmProgress: ready ? 1 : clamp(lengthPx / ENGINE_CONFIG.MIN_STRING_LENGTH_PX, 0, 1),
+      ready: lengthPx >= ENGINE_CONFIG.MIN_STRING_LENGTH_PX,
     };
   }
 
@@ -814,7 +781,6 @@ export class GestureEngine {
 
     for (const s of this.strings) {
       for (const side of ['p1', 'p2'] as const) {
-        // Don't steal an endpoint another hand is already actively holding
         let heldByOther = false;
         for (const [handId, grab] of this.endpointGrabs.entries()) {
           if (
@@ -859,12 +825,17 @@ export class GestureEngine {
 
     let nextPoint: Point;
     if (rawDist < ENGINE_CONFIG.MIN_STRING_LENGTH_PX) {
-      // Clamp to minimum playable length along the pull direction so the string never collapses
       const prevMoving = grab.side === 'p1' ? str.p1 : str.p2;
       const fallbackDx = prevMoving.x - anchor.x;
       const fallbackDy = prevMoving.y - anchor.y;
-      const dirX = rawDist > 1e-3 ? dx / rawDist : fallbackDx / Math.max(Math.hypot(fallbackDx, fallbackDy), 1);
-      const dirY = rawDist > 1e-3 ? dy / rawDist : fallbackDy / Math.max(Math.hypot(fallbackDx, fallbackDy), 1);
+      const dirX =
+        rawDist > 1e-3
+          ? dx / rawDist
+          : fallbackDx / Math.max(Math.hypot(fallbackDx, fallbackDy), 1);
+      const dirY =
+        rawDist > 1e-3
+          ? dy / rawDist
+          : fallbackDy / Math.max(Math.hypot(fallbackDx, fallbackDy), 1);
       nextPoint = {
         x: anchor.x + dirX * ENGINE_CONFIG.MIN_STRING_LENGTH_PX,
         y: anchor.y + dirY * ENGINE_CONFIG.MIN_STRING_LENGTH_PX,
@@ -898,7 +869,7 @@ export class GestureEngine {
 
   private releaseEndpointGrab(
     handId: string,
-    finalStablePoint: Point | null,
+    finalFirmPoint: Point | null,
     timestampMs: number,
   ): void {
     const grab = this.endpointGrabs.get(handId);
@@ -908,11 +879,10 @@ export class GestureEngine {
     const str = this.strings.find((s) => s.id === grab.stringId);
     if (!str) return;
 
-    if (finalStablePoint) {
-      this.applyEndpointMove(grab, finalStablePoint, this.lastViewportWidth, timestampMs);
+    if (finalFirmPoint) {
+      this.applyEndpointMove(grab, finalFirmPoint, this.lastViewportWidth, timestampMs);
     }
 
-    // Small settle vibration + grace window so releasing fingers don't false-pluck
     str.amplitude = Math.max(str.amplitude, 4);
     str.glow = 0.75;
     str.lastPluckMs = Math.max(str.lastPluckMs, timestampMs);

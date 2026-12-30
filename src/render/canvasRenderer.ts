@@ -238,47 +238,36 @@ function drawPreviewString(
   ctx: CanvasRenderingContext2D,
   preview: PreviewString,
 ): void {
-  const { p1, p2, lengthPx, note, ready, confirmProgress } = preview;
+  const { p1, p2, lengthPx, note, ready } = preview;
 
   ctx.save();
-  if (ready) {
-    // Solid bright cyan glow signals releasing now will cleanly anchor the string
-    ctx.strokeStyle = 'rgba(76, 201, 240, 0.55)';
-    ctx.lineWidth = 7;
-    ctx.shadowColor = '#4cc9f0';
-    ctx.shadowBlur = 16;
-    ctx.beginPath();
-    ctx.moveTo(p1.x, p1.y);
-    ctx.lineTo(p2.x, p2.y);
-    ctx.stroke();
+  ctx.lineCap = 'round';
 
-    ctx.strokeStyle = '#e0f7ff';
-    ctx.lineWidth = 2.2;
-    ctx.shadowBlur = 0;
-    ctx.beginPath();
-    ctx.moveTo(p1.x, p1.y);
-    ctx.lineTo(p2.x, p2.y);
-    ctx.stroke();
-  } else {
-    ctx.setLineDash([7, 6]);
-    ctx.strokeStyle = `rgba(144, 224, 239, ${(0.35 + confirmProgress * 0.45).toFixed(2)})`;
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(p1.x, p1.y);
-    ctx.lineTo(p2.x, p2.y);
-    ctx.stroke();
-    ctx.setLineDash([]);
-  }
+  // Always show a bright glowing live string between both pinched hands at any distance
+  ctx.strokeStyle = ready
+    ? 'rgba(76, 201, 240, 0.58)'
+    : 'rgba(76, 201, 240, 0.35)';
+  ctx.lineWidth = ready ? 8 : 5;
+  ctx.shadowColor = '#4cc9f0';
+  ctx.shadowBlur = ready ? 16 : 10;
+  ctx.beginPath();
+  ctx.moveTo(p1.x, p1.y);
+  ctx.lineTo(p2.x, p2.y);
+  ctx.stroke();
 
-  drawPinCap(ctx, p1, ready ? 6 : 4);
-  drawPinCap(ctx, p2, ready ? 6 : 4);
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 2.2;
+  ctx.shadowBlur = 0;
+  ctx.beginPath();
+  ctx.moveTo(p1.x, p1.y);
+  ctx.lineTo(p2.x, p2.y);
+  ctx.stroke();
+
+  drawPinCap(ctx, p1, 5.8);
+  drawPinCap(ctx, p2, 5.8);
 
   const mid = midpoint(p1, p2);
-  if (ready) {
-    drawNoteLabel(ctx, mid.x, mid.y - 16, `${note.name} · ${Math.round(lengthPx)}px`, 0.95);
-  } else if (lengthPx >= 24) {
-    drawNoteLabel(ctx, mid.x, mid.y - 16, 'pull apart...', 0.65);
-  }
+  drawNoteLabel(ctx, mid.x, mid.y - 16, `${note.name} · ${Math.round(lengthPx)}px`, 0.96);
   ctx.restore();
 }
 

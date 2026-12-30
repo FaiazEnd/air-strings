@@ -2,20 +2,18 @@ import { describe, expect, it } from 'vitest';
 import {
   ENGINE_CONFIG,
   GestureEngine,
-  Point3D,
   TrackedHand,
 } from '../src/engine/gestureEngine';
 import type { Point } from '../src/engine/geometry';
 
-/** Helper that builds a synthetic 21-point hand with controlled pinch gap and optional 3D world landmarks. */
+/** Helper that builds a synthetic 21-point hand with controlled pinch gap. */
 function makeHand(
-  id: 'Left' | 'Right',
+  id: string,
   indexTip: Point,
   pinchGapRatio: number,
   options?: {
     palmSize?: number;
-    worldGapRatio?: number;
-    fist?: boolean;
+    padPinch?: boolean;
   },
 ): TrackedHand {
   const palmSize = options?.palmSize ?? 100;
@@ -30,25 +28,25 @@ function makeHand(
   landmarks[9] = { x: indexTip.x, y: indexTip.y + palmSize * 0.5 };
   landmarks[17] = { x: indexTip.x + palmSize * 0.45, y: indexTip.y + palmSize * 0.6 };
 
-  // PIP joints (6, 10, 14) closer to wrist than extended fingertips
-  landmarks[6] = { x: indexTip.x - 10, y: indexTip.y + palmSize * 0.35 };
-  landmarks[10] = { x: indexTip.x + 15, y: indexTip.y + palmSize * 0.35 };
-  landmarks[14] = { x: indexTip.x + 35, y: indexTip.y + palmSize * 0.4 };
+  // Index DIP (7) and Fingertips (8, 12, 16, 20)
+  landmarks[7] = { x: indexTip.x, y: indexTip.y + palmSize * 0.18 };
+  landmarks[8] = { ...indexTip };
 
-  // Fingertips (8, 12, 16, 20)
-  landmarks[8] = options?.fist
-    ? { x: indexTip.x, y: indexTip.y + palmSize * 1.1 }
-    : { ...indexTip };
-  landmarks[4] = {
-    x: landmarks[8].x,
-    y: landmarks[8].y + pinchGapRatio * palmSize,
-  };
-  landmarks[12] = options?.fist
-    ? { x: indexTip.x + 15, y: indexTip.y + palmSize * 1.15 }
-    : { x: indexTip.x + 25, y: indexTip.y - 10 };
-  landmarks[16] = options?.fist
-    ? { x: indexTip.x + 35, y: indexTip.y + palmSize * 1.15 }
-    : { x: indexTip.x + 45, y: indexTip.y };
+  if (options?.padPinch) {
+    // Thumb touches index DIP pad while staying farther from the very tip
+    landmarks[4] = {
+      x: landmarks[7].x,
+      y: landmarks[7].y + pinchGapRatio * palmSize,
+    };
+  } else {
+    landmarks[4] = {
+      x: landmarks[8].x,
+      y: landmarks[8].y + pinchGapRatio * palmSize,
+    };
+  }
+
+  landmarks[12] = { x: indexTip.x + 25, y: indexTip.y - 10 };
+  landmarks[16] = { x: indexTip.x + 45, y: indexTip.y };
   landmarks[20] = { x: indexTip.x + 65, y: indexTip.y + 10 };
 
   const normalizedLandmarks = landmarks.map((p) => ({
@@ -56,22 +54,12 @@ function makeHand(
     y: p.y / 720,
   }));
 
-  let worldLandmarks: Point3D[] | undefined;
-  if (options?.worldGapRatio !== undefined) {
-    const scale = 0.09; // ~9cm palm
-    worldLandmarks = landmarks.map((p) => ({
-      x: (p.x - indexTip.x) / palmSize * scale,
-      y: (p.y - indexTip.y) / palmSize * scale,
-      z: 0,
-    }));
-    worldLandmarks[4] = {
-      x: worldLandmarks[8].x,
-      y: worldLandmarks[8].y,
-      z: options.worldGapRatio * scale,
-    };
-  }
-
-  return { id, handedness: id, landmarks, normalizedLandmarks, worldLandmarks };
+  return {
+    id,
+    handedness: id.includes('Right') ? 'Right' : 'Left',
+    landmarks,
+    normalizedLandmarks,
+  };
 }
 
 /** Runs multiple frames at 30fps (33ms step) to advance smoothing + debounce timers naturally. */
@@ -96,92 +84,80 @@ function runFrames(
 }
 
 describe('GestureEngine', () => {
-  it('pulls a preview string after confirmed intentional pinch and anchors it on release', () => {
+  it('immediately shows a string when both hands pinch at ANY distance and dynamically changes length until release', () => {
     const engine = new GestureEngine();
     engine.setScale('chromatic');
 
-    // Open hands enter
-    let t = runFrames(engine, 100, 3, () => [
-      makeHand('Left', { x: 300, y: 300 }, 0.75),
-      makeHand('Right', { x: 700, y: 300 }, 0.75),
+    // Open hands enter very close together (only 12 px apart!)
+    let t = runFrames(engine, 100, 2, () => [
+      makeHand('hand-0', { x: 500, y: 300 }, 0.8),
+      makeHand('hand-1', { x: 512, y: 300 }, 0.8),
     ]);
     expect(engine.getSnapshot().previewString).toBeNull();
 
-    // Both hands pinch and hold past PINCH_CONFIRM_MS + MIN_PULL_HOLD_MS
-    t = runFrames(engine, t, 10, () => [
-      makeHand('Left', { x: 300, y: 300 }, 0.12),
-      makeHand('Right', { x: 700, y: 300 }, 0.12),
+    // Pinch both hands while still only 12 px apart -> string immediately appears!
+    t = runFrames(engine, t, 4, () => [
+      makeHand('hand-0', { x: 500, y: 300 }, 0.16),
+      makeHand('hand-1', { x: 512, y: 300 }, 0.16),
     ]);
-    const pulling = engine.getSnapshot();
-    expect(pulling.previewString).not.toBeNull();
-    expect(pulling.previewString!.ready).toBe(true);
-    expect(pulling.previewString!.lengthPx).toBeCloseTo(400, 0);
-    expect(pulling.logs.some((l) => l.right === 'pull a string')).toBe(true);
+    expect(engine.getSnapshot().previewString).not.toBeNull();
+    expect(engine.getSnapshot().previewString!.lengthPx).toBeLessThan(30);
 
-    // 1-frame MediaPipe drop of 1 hand should NOT prematurely commit the string
+    // While keeping both hands pinched, stretch them wide apart (500 px) -> length & note update live!
+    t = runFrames(engine, t, 12, () => [
+      makeHand('hand-0', { x: 250, y: 300 }, 0.22),
+      makeHand('hand-1', { x: 750, y: 300 }, 0.22),
+    ]);
+    const stretched = engine.getSnapshot().previewString!;
+    expect(stretched).not.toBeNull();
+    expect(stretched.lengthPx).toBeGreaterThan(470);
+    const lowMidi = stretched.note.midi;
+
+    // Now move hands closer together while STILL pinched (even with medium gap 0.40 inside hysteresis band!)
+    t = runFrames(engine, t, 12, () => [
+      makeHand('hand-0', { x: 400, y: 300 }, 0.4),
+      makeHand('hand-1', { x: 600, y: 300 }, 0.4),
+    ]);
+    const shortened = engine.getSnapshot().previewString!;
+    expect(shortened).not.toBeNull();
+    expect(shortened.lengthPx).toBeLessThan(230);
+    expect(shortened.note.midi).toBeGreaterThan(lowMidi);
+
+    // 1-frame MediaPipe hand drop should NOT prematurely anchor the string
     engine.update({
       timestampMs: t,
       viewportWidth: 1280,
       viewportHeight: 720,
-      hands: [makeHand('Left', { x: 300, y: 300 }, 0.12)],
+      hands: [makeHand('hand-0', { x: 400, y: 300 }, 0.25)],
       faceCount: 0,
     });
     t += 33;
     expect(engine.getSnapshot().strings).toHaveLength(0);
     expect(engine.getSnapshot().previewString).not.toBeNull();
 
-    // Both hands back, then cleanly release past PINCH_RELEASE_MS -> commits string!
-    t = runFrames(engine, t, 2, () => [
-      makeHand('Left', { x: 300, y: 300 }, 0.12),
-      makeHand('Right', { x: 700, y: 300 }, 0.12),
-    ]);
+    // Release both hands -> anchors at the final ~200 px length!
     t = runFrames(engine, t, 6, () => [
-      makeHand('Left', { x: 300, y: 300 }, 0.75),
-      makeHand('Right', { x: 700, y: 300 }, 0.75),
+      makeHand('hand-0', { x: 400, y: 300 }, 0.8),
+      makeHand('hand-1', { x: 600, y: 300 }, 0.8),
     ]);
-
     const afterRelease = engine.getSnapshot();
     expect(afterRelease.previewString).toBeNull();
     expect(afterRelease.strings).toHaveLength(1);
-    expect(afterRelease.strings[0].lengthPx).toBeCloseTo(400, 0);
-    expect(afterRelease.logs.some((l) => l.kind === 'create')).toBe(true);
+    expect(afterRelease.strings[0].lengthPx).toBeCloseTo(200, -1);
   });
 
-  it('rejects 2D perspective false pinches when 3D world landmarks are apart and rejects clenched fists', () => {
+  it('detects pad-to-pad pinches (thumb touching index DIP pad) reliably', () => {
     const engine = new GestureEngine();
-
-    // 2D gap looks tiny (0.08) due to depth overlap, but 3D world gap is 0.65 (not touching)
-    let t = runFrames(engine, 100, 10, () => [
-      makeHand('Left', { x: 300, y: 300 }, 0.08, { worldGapRatio: 0.65 }),
-      makeHand('Right', { x: 700, y: 300 }, 0.08, { worldGapRatio: 0.65 }),
+    let t = runFrames(engine, 100, 2, () => [
+      makeHand('hand-0', { x: 300, y: 300 }, 0.8),
+      makeHand('hand-1', { x: 650, y: 300 }, 0.8),
     ]);
-    expect(engine.getSnapshot().previewString).toBeNull();
-    expect(engine.getSnapshot().pinchStates.every((p) => !p.pinching)).toBe(true);
-
-    // Clenched fists should also not trigger a pinch
-    runFrames(engine, t, 10, () => [
-      makeHand('Left', { x: 300, y: 300 }, 0.1, { fist: true }),
-      makeHand('Right', { x: 700, y: 300 }, 0.1, { fist: true }),
+    runFrames(engine, t, 5, () => [
+      makeHand('hand-0', { x: 300, y: 300 }, 0.14, { padPinch: true }),
+      makeHand('hand-1', { x: 650, y: 300 }, 0.14, { padPinch: true }),
     ]);
-    expect(engine.getSnapshot().previewString).toBeNull();
-  });
-
-  it('cancels accidental brief two-hand pinches released before hold/stretch intent', () => {
-    const engine = new GestureEngine();
-    let t = runFrames(engine, 100, 3, () => [
-      makeHand('Left', { x: 300, y: 300 }, 0.75),
-      makeHand('Right', { x: 650, y: 300 }, 0.75),
-    ]);
-    // Briefly cross threshold just enough to enter pulling (~3 frames), then immediately open without moving
-    t = runFrames(engine, t, 4, () => [
-      makeHand('Left', { x: 300, y: 300 }, 0.1),
-      makeHand('Right', { x: 650, y: 300 }, 0.1),
-    ]);
-    t = runFrames(engine, t, 6, () => [
-      makeHand('Left', { x: 300, y: 300 }, 0.8),
-      makeHand('Right', { x: 650, y: 300 }, 0.8),
-    ]);
-    expect(engine.getSnapshot().strings).toHaveLength(0);
+    expect(engine.getSnapshot().previewString).not.toBeNull();
+    expect(engine.getSnapshot().pinchStates.every((p) => p.pinching)).toBe(true);
   });
 
   it('lets you pinch one side of a string to shorten it live, raises pitch, and allows live fretting + plucking', () => {
@@ -198,45 +174,45 @@ describe('GestureEngine', () => {
 
     // Left hand hovers near p1 (200, 350) -> hover indicator activates
     let t = runFrames(engine, 400, 3, () => [
-      makeHand('Left', { x: 205, y: 350 }, 0.7),
-      makeHand('Right', { x: 560, y: 260 }, 0.7),
+      makeHand('hand-0', { x: 204, y: 350 }, 0.75),
+      makeHand('hand-1', { x: 560, y: 260 }, 0.75),
     ]);
     expect(engine.getSnapshot().hoveredEndpoints).toHaveLength(1);
     expect(engine.getSnapshot().hoveredEndpoints[0].side).toBe('p1');
 
     // Left hand pinches p1 and drags inward to x=480 (shortening string from 520 px -> ~240 px)
-    t = runFrames(engine, t, 6, () => [
-      makeHand('Left', { x: 205, y: 350 }, 0.12),
-      makeHand('Right', { x: 560, y: 260 }, 0.7),
+    t = runFrames(engine, t, 5, () => [
+      makeHand('hand-0', { x: 204, y: 350 }, 0.14),
+      makeHand('hand-1', { x: 560, y: 260 }, 0.75),
     ]);
     expect(engine.getSnapshot().activeGrabs).toHaveLength(1);
     expect(engine.getSnapshot().activeGrabs[0].side).toBe('p1');
 
     t = runFrames(engine, t, 12, () => [
-      makeHand('Left', { x: 480, y: 350 }, 0.12),
-      makeHand('Right', { x: 590, y: 280 }, 0.7),
+      makeHand('hand-0', { x: 480, y: 350 }, 0.18),
+      makeHand('hand-1', { x: 590, y: 280 }, 0.75),
     ]);
     const shortened = engine.getSnapshot().strings[0];
     expect(shortened.lengthPx).toBeLessThan(260);
     expect(shortened.note.midi).toBeGreaterThan(initialMidi);
 
-    // While Left hand STILL holds p1 shorter ("fretting"), Right hand flicks across the shortened string!
+    // While hand-0 STILL holds p1 shorter ("fretting"), hand-1 flicks across the shortened string!
     const livePlucks = engine.update({
       timestampMs: t,
       viewportWidth: 1280,
       viewportHeight: 720,
       hands: [
-        makeHand('Left', { x: 480, y: 350 }, 0.12),
-        makeHand('Right', { x: 590, y: 420 }, 0.7),
+        makeHand('hand-0', { x: 480, y: 350 }, 0.18),
+        makeHand('hand-1', { x: 590, y: 420 }, 0.75),
       ],
       faceCount: 0,
     });
     expect(livePlucks).toHaveLength(1);
     expect(livePlucks[0].note.midi).toBe(shortened.note.midi);
 
-    // Try pushing p1 right on top of p2 (720, 350) -> clamps cleanly to MIN_STRING_LENGTH_PX
+    // Pushing p1 right onto p2 clamps cleanly to MIN_STRING_LENGTH_PX
     t = runFrames(engine, t + 33, 10, () => [
-      makeHand('Left', { x: 710, y: 350 }, 0.12),
+      makeHand('hand-0', { x: 715, y: 350 }, 0.16),
     ]);
     expect(engine.getSnapshot().strings[0].lengthPx).toBeGreaterThanOrEqual(
       ENGINE_CONFIG.MIN_STRING_LENGTH_PX - 1,
@@ -244,7 +220,7 @@ describe('GestureEngine', () => {
 
     // Release pinch -> grab clears and string stays anchored at shortened length
     t = runFrames(engine, t, 6, () => [
-      makeHand('Left', { x: 710, y: 350 }, 0.8),
+      makeHand('hand-0', { x: 715, y: 350 }, 0.8),
     ]);
     expect(engine.getSnapshot().activeGrabs).toHaveLength(0);
     expect(engine.getSnapshot().strings).toHaveLength(1);
@@ -280,7 +256,7 @@ describe('GestureEngine', () => {
       timestampMs: t0,
       viewportWidth: 1280,
       viewportHeight: 720,
-      hands: [makeHand('Right', { x: 450, y: 300 }, 0.7)],
+      hands: [makeHand('Right', { x: 450, y: 300 }, 0.75)],
       faceCount: 0,
     });
 
@@ -288,7 +264,7 @@ describe('GestureEngine', () => {
       timestampMs: t0 + 30,
       viewportWidth: 1280,
       viewportHeight: 720,
-      hands: [makeHand('Right', { x: 450, y: 400 }, 0.7)],
+      hands: [makeHand('Right', { x: 450, y: 400 }, 0.75)],
       faceCount: 0,
     });
     expect(plucks).toHaveLength(1);
@@ -301,7 +277,7 @@ describe('GestureEngine', () => {
       timestampMs: t0 + 60,
       viewportWidth: 1280,
       viewportHeight: 720,
-      hands: [makeHand('Right', { x: 450, y: 300 }, 0.7)],
+      hands: [makeHand('Right', { x: 450, y: 300 }, 0.75)],
       faceCount: 0,
     });
     expect(blocked).toHaveLength(0);
@@ -311,7 +287,7 @@ describe('GestureEngine', () => {
       timestampMs: t0 + 160,
       viewportWidth: 1280,
       viewportHeight: 720,
-      hands: [makeHand('Right', { x: 450, y: 400 }, 0.7)],
+      hands: [makeHand('Right', { x: 450, y: 400 }, 0.75)],
       faceCount: 0,
     });
     expect(secondPluck).toHaveLength(1);
